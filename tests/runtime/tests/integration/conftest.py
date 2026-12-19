@@ -1,0 +1,195 @@
+# Over 150 lines: this is the folder's one setup file (small-files rules 3 and 4).
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def tool_environment(tmp_path_factory):
+    root = tmp_path_factory.mktemp("tool-versions")
+    checkout = root / "checkout"
+    session = checkout / "bin" / "land_v55" / "session"
+    session.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[4] / "bin"
+    (checkout / "share").mkdir()
+    shutil.copy2(source.parent / "share" / "codeteam_find_tool.py", checkout / "share")
+    shutil.copy2(source / "codeteam-check-team", checkout / "bin")
+    shutil.copy2(source / "land_v55" / "session" / "_tool_load.py", session)
+    shutil.copytree(source / "land_v55" / "session" / "check_team", session / "check_team",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+
+    home = root / "home"
+    teams = checkout / "teams"
+    decoys = home / "codeteam-work" / "codeteam" / "teams"
+    teams.mkdir()
+    decoys.mkdir(parents=True)
+    git = shutil.which("git")
+    for team, tags in {
+        "widgets": ("keep/v54/x", "keep/v54/y"),
+        "tao": ("v0.2.0", "v0.3.0", "v0.10.0"),
+        "bricks": ("v0.1.0", "v0.2.0"),
+        "jin": ("v0.1.0",),
+        "decoy-bricks": ("v9.9.9",),
+    }.items():
+        repo = root / team
+        repo.mkdir()
+        subprocess.run([git, "init", "-q", str(repo)], check=True)
+        subprocess.run(
+            [git, "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "initial"],
+            check=True,
+        )
+        for tag in tags:
+            subprocess.run([git, "-C", str(repo), "tag", tag], check=True)
+        if team != "decoy-bricks":
+            (teams / f"{team}.toml").write_text(f"repo = {json.dumps(str(repo))}\n")
+            decoy_repo = root / "decoy-bricks" if team == "bricks" else repo
+            (decoys / f"{team}.toml").write_text(f"repo = {json.dumps(str(decoy_repo))}\n")
+
+    for name in ("no-version", "not-installed", "version-read"):
+        tools = root / name
+        tools.mkdir()
+        (tools / "git").symlink_to(git)
+        versions = {
+            "cctao": "cctao 0.3.0 (unknown)",
+            "mr": "bricks 0.2.0 unknown",
+            "ts": "0.1.0 (df520cedd765)",
+        }
+        if name == "no-version":
+            versions["ccjin"] = "ccjin: no such flag"
+        if name == "version-read":
+            versions["ccjin"] = "ccjin 0.1.0"
+        for cmd, version in versions.items():
+            script = tools / cmd
+            script.write_text(f"#!/bin/sh\necho '{version}'\n")
+            script.chmod(0o755)
+    return checkout, home, root
+
+
+@pytest.fixture
+def tool_module(tool_environment, request, monkeypatch, tmp_path):
+    checkout, home, root = tool_environment
+    scenario = request.param
+    tools = root / ("not-installed" if scenario in ("local-bin", "no-home") else scenario)
+    if scenario == "local-bin":
+        home = tmp_path / "home"
+        local_bin = home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        ccjin = local_bin / "ccjin"
+        ccjin.write_text("#!/bin/sh\necho 'ccjin 0.1.0'\n")
+        ccjin.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    loader = importlib.machinery.SourceFileLoader("check_team_under_test", str(checkout / "bin" / "codeteam-check-team"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    if scenario == "no-home":
+        local_bin = tmp_path / "~" / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        ccjin = local_bin / "ccjin"
+        ccjin.write_text("#!/bin/sh\n: > marker\necho 'ccjin 0.1.0'\n")
+        ccjin.chmod(0o755)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("HOME")
+        monkeypatch.setattr(pwd, "getpwuid", Mock(side_effect=KeyError))
+    return module, root / "decoy-bricks", home / ".local" / "bin", tmp_path / "marker"
+
+
+@pytest.fixture
+def type_all_module(monkeypatch):
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    loader = importlib.machinery.SourceFileLoader(
+        "codeteam_type_all", str(Path(__file__).resolve().parents[4] / "bin" / "codeteam-type-all")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def type_all_run(type_all_module, monkeypatch, tmp_path):
+    """run(statuses, screens, state, extra_argv, command): codeteam-type-all's main() over one team with one session,
+    the agent's statuses and screens read in turn on each pass; returns the herdr Mock once main() exits."""
+    def run(statuses, screens, state, extra_argv, command):
+        (tmp_path / "teams").mkdir()
+        (tmp_path / "teams" / "t1.toml").write_text("")
+        team_dir = tmp_path / "team"
+        team_dir.mkdir()
+        (team_dir / "up").touch()
+        session = SimpleNamespace(key="session-1", display="session-1", agent="agent-1")
+        team = SimpleNamespace(dir=team_dir, halted=lambda: False, product="t1",
+                               sessions=lambda: [session], load_state=lambda: state)
+        herdr = Mock()
+        status_iter, screen_iter = iter(statuses), iter(screens)
+        runtime = SimpleNamespace(
+            workspace=lambda create=False: True,
+            observe=lambda ws: {session.key: (next(status_iter),)},
+            between_turns=lambda *args: False,
+            screen=lambda s: next(screen_iter),
+            herdr=herdr,
+        )
+        monkeypatch.setattr(type_all_module, "HOME", tmp_path)
+        monkeypatch.setattr(type_all_module, "Team", lambda path: team)
+        monkeypatch.setattr(type_all_module, "Runtime", lambda t, log: runtime)
+        monkeypatch.setattr(type_all_module.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(sys, "argv", ["codeteam-type-all", "--teams", "t1", *extra_argv, command])
+        with pytest.raises(SystemExit):
+            type_all_module.main()
+        return herdr
+    return run
+
+
+@pytest.fixture
+def fake_preflight_codegraph(tmp_path, monkeypatch):
+    """install(answers): put a fake `codegraph` program first on PATH, one real process per call answering from
+    `answers`; returns its concurrency state file ("active peak")."""
+    def install(answers):
+        table = tmp_path / "answers.json"
+        table.write_text(json.dumps(answers))
+        state = tmp_path / "concurrency"
+        state.write_text("0 0")
+        executable = tmp_path / "codegraph"
+        executable.write_text(f'''#!{sys.executable} -IS
+import fcntl, json, os, sys
+
+def count(delta):
+    with open(os.environ["POOL_STATE"], "r+") as state:
+        fcntl.flock(state, fcntl.LOCK_EX)
+        active, peak = map(int, state.read().split())
+        active += delta
+        peak = max(peak, active)
+        state.seek(0)
+        state.write(f"{{active}} {{peak}}")
+        state.truncate()
+        fcntl.flock(state, fcntl.LOCK_UN)
+
+count(1)
+try:
+    with open(os.environ["POOL_ANSWERS"]) as table:
+        code, out, err = json.load(table)[json.dumps(sys.argv[1:])]
+    sys.stdout.write(out)
+    sys.stderr.write(err)
+finally:
+    count(-1)
+sys.exit(code)
+''')
+        executable.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+        monkeypatch.setenv("POOL_ANSWERS", str(table))
+        monkeypatch.setenv("POOL_STATE", str(state))
+        return state
+    return install

@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+host: object  # bin/codeteam-land's namespace, set by land_v55.bind before this file runs
+
+
+def publish_batch(team: Team, rec: dict, folder: Path, cfg: Path, step: str = "land-verdict") -> None:
+    """G8 for a batch record (SPEC v5.5 §8 step 4; its callers hold the landing lock). First, on a team that runs
+    ccjin, G8 asks once for the batch (integration_proven), outside the approvals lock, and its "g8" goes to each
+    member's record. Then, in one holding of approvals_lock (so a send-back or withdraw lands either before the read or
+    after base has moved), the review is read again and, when no member left it, base moves once, to integration, only
+    if it is still where this tool recorded it; nothing else runs under the lock. When a member was sent back or
+    withdrawn after it landed (unapproved_members), base does not move; once the lock is released that member and its
+    set partners leave (_without) and the rest land again from G6 and publish on their own, or, with no rest or none of
+    it landing again, the publish refuses (exit 3). Moved, the new position is recorded, the held G9 set is dropped if
+    the batch's G7 receipts commit took it (drop_taken_receipts; members' records do not carry that commit), and, when
+    base moved from its recorded position, the team's live checkout moves onto base and, once it has moved, its loops
+    restart, its landing runners are asked to restart and, in codeteam's own checkout, the build queue's restart is
+    requested (move_live_checkout) if the diff from the recorded base touches their code (or there is no recorded base,
+    or the diff or a program file cannot be read); each member's own approval (this squash's approval) is marked
+    published (mark_approval_published). Refused: once the lock is released, integration goes back to the base where it
+    is now (reset_batch) and the batch lands again from G6 after accept-positions (exit 3). Then each member in order is
+    saved alone in LANDING_FILE and handed to publish_landing with recheck=False (base has moved and the approvals are
+    marked published), whose own publish is now a no-op move (base is already at integration, its recorded position),
+    so it writes the member's PUBLISHED_FILE row, removes LANDING_FILE, prints `published <id> ...`, runs §9 for the
+    member and moves the zones naming the member's zone as published, or, under moves_after_lock (its callers hold the
+    landing lock inside one), queues those moves for after the lock is released (a repeat move moves no commit
+    again, but it re-reads every zone and rewrites the moves record). A member whose publish_landing exits
+    (its inline zone moves failed after the publish, exit 1) does not stop the rest, so every member gets its row;
+    the first such exit code is then raised.
+    Each member's call names its own change ID, and its record carries review_commit, its own squash commit, so the
+    review request reads that member's diff, not the batch's."""
+    base = team.m.get("base", "main")
+    base_ref = f"refs/heads/{base}"
+    expected = (host.recorded_positions(team.dir / host.POSITIONS_FILE) or {}).get(base_ref)
+    host.integration_proven(team, rec, folder)
+    refused = None
+    with host.approvals_lock(team):
+        left = host.unapproved_members(team, rec)
+        if not left:
+            try:
+                target = host.codeteam_jj.publish(folder, base, team.integration, expected, config=cfg)
+            except host.codeteam_jj.PublishRefused as e:
+                refused = e
+    if left:
+        _without(team, rec, left, folder, cfg, expected, step)
+        return
+    if refused:
+        host.reset_batch(team, rec, folder, cfg, origin=refused.position, step=step)
+        host.die(f"publish refused: {refused}; integration reset to {refused.position}; once the orchestrator accepts "
+                 f"the moved {base} (accept-positions), land the batch again from G6: land-change --all", host.GATE)
+    host.record_positions(team, {base_ref: target}, "publish")
+    host.drop_taken_receipts(team, rec)
+    if target != expected:
+        host.move_live_checkout(team, expected, target)
+    # Each member's moves move every zone, inline or queued until the landing lock is released; a repeat move moves
+    # no commit again, but it re-reads every zone and rewrites the moves record.
+    for member in host.landing_members(rec):
+        host.mark_approval_published(team, member["zone"], member["commit"])
+    exit_code = None
+    for member in host.landing_members(rec):
+        record = {**member, "base": rec["base"], "time": rec["time"], "review_commit": member["commit"],
+                  **({"g8": rec["g8"]} if "g8" in rec else {})}
+        host.save_record(team.dir / host.LANDING_FILE, record)
+        try:
+            host.publish_landing(team, member["change_id"], record, folder, cfg, step, recheck=False)
+        except SystemExit as e:
+            exit_code = e.code if exit_code is None else exit_code
+    if exit_code is not None:
+        host.sys.exit(exit_code)
+
+
+def _without(team: Team, rec: dict, left: list[dict], folder: Path, cfg: Path, expected: str | None,
+             step: str) -> None:
+    """The members in left and their set partners (same "v55_set", §17: the set goes back whole) leave the batch:
+    integration goes back to the recorded base (reset_batch), each leaving member's zone is told and one line printed
+    per member, then the rest land again from G6 and publish (reland_rest). No rest, or none of it lands again: the
+    publish refuses (exit 3), nothing left to publish."""
+    members = host.landing_members(rec)
+    sent = {member["change_id"] for member in left}
+    sets = {member["v55_set"] for member in left if member.get("v55_set")}
+    leaving = [member for member in members if member["change_id"] in sent or member.get("v55_set") in sets]
+    position = host.reset_batch(team, rec, folder, cfg, origin=expected or None, step=step)
+    for member in leaving:
+        if member["change_id"] in sent:
+            told = (f"{member['change_id']} was not published: it was sent back or withdrawn after it landed. Sent "
+                    "back, it lands again once Kong approves it again; withdrawn, it is retired and the zone's next "
+                    "squash is a new change")
+        else:
+            told = (f"{member['change_id']} comes back with its set {member['v55_set']}: a member was sent back or "
+                    "withdrawn after it landed; the set lands again whole once that member is approved again or the "
+                    "set is ended")
+        team.notify(host.zone_coordinator(team, member["zone"]), "NOTE", told)
+        print(f"not published {member['change_id']}: integration back on {position}; back to zone/{member['zone']}")
+    rest = [member for member in members if member not in leaving]
+    if not rest:
+        host.die(f"publish refused: {', '.join(sorted(sent))} sent back or withdrawn after landing; integration reset "
+                 f"to {position}; nothing left in the batch to publish", host.GATE)
+    if not host.reland_rest(team, rest, cfg):
+        host.die(f"publish refused: {', '.join(sorted(sent))} sent back or withdrawn after landing; integration reset "
+                 f"to {position}; none of the rest landed again, so nothing was left to publish", host.GATE)

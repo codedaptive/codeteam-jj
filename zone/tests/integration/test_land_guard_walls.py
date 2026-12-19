@@ -1,0 +1,202 @@
+#!/usr/bin/env -S python3 -u
+"""Landing gives a zone from a manifest glob the reference docs zone-docs.json names for its folder, as the zone guard
+does (acme #3924, 2026-11-12: acme is apps/* and INSTALLER_INTERFACE.md is its by zone-docs.json, but landing built
+its walls with an empty zone and refused the doc).
+Zone integration (rule 11; codeteam-jj Nagatha via #4574, D543): codeteam-land's guard_walls with the real
+lane_walls, both the zone lane's files, on real temp files; and g1_outside_walls' drop of a generated file whose
+input the same change edits (SPEC v5.5 §18) unless the manifest's orchestrator_owns names it. Stage 2 checks
+partner merges against member walls, and Stage 3 reviews each member's own commits in a real Git landing set. The file
+passes 150 lines to keep the Stage 2 walls tests with the partner-rule rows that share partner_repo."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+_loader = importlib.machinery.SourceFileLoader("land_v55_walls_setup", str(Path(__file__).with_name("land-v55-setup.py")))
+setup = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(setup)
+
+pytestmark = pytest.mark.skipif(os.environ.get("CODETEAM_TEST_GROUP", "unit") != "integration",
+                                reason="integration group only; run with CODETEAM_TEST_GROUP=integration")
+
+ROOT = Path(__file__).resolve().parents[3]
+cl = setup.load_entry("cl_glob_walls")
+
+DOCS = ("docs/reference/INSTALLER_INTERFACE.md", "docs/_public/reference/INSTALLER_INTERFACE.md")
+
+
+def team(d, lanes, zones):
+    root = Path(d)
+    (root / "team").mkdir()
+    (root / "team" / "team.json").write_text(json.dumps({"lanes": {}}))
+    manifest = root / "t.toml"
+    manifest.write_text("")
+    return SimpleNamespace(m={"lanes": lanes}, zones=zones, root=root, manifest=manifest)
+
+
+def zone_docs(home, mapping):
+    """codeteam_home with its own zone/zone-docs.json, so the test does not depend on the repo's map."""
+    home = Path(home)
+    (home / "zone").mkdir()
+    (home / "zone" / "zone-docs.json").write_text(json.dumps(mapping))
+    (home / "share").symlink_to(ROOT / "share")
+    return home
+
+
+def test_a_glob_zone_owns_the_docs_zone_docs_names_for_its_folder():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+        home = zone_docs(h, {"INSTALLER": "apps/acme"})
+        with patch.object(cl, "HERE", home / "bin"):
+            t = team(d, [{"glob": "apps/*", "role": "zone"}],
+                     {"acme": ["apps/acme"], "acme-mgr": ["apps/acme-mgr"]})
+            walls = cl.guard_walls(t, "acme")
+            assert walls is not None
+            assert walls.zone == "apps/acme", walls.zone
+            for f in DOCS:
+                assert walls.owns_doc(f), f
+            assert not any(cl.guard_walls(t, "acme-mgr").owns_doc(f) for f in DOCS)
+
+
+def test_a_named_lane_keeps_its_own_path():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+        home = zone_docs(h, {"INSTALLER": "apps/acme"})
+        with patch.object(cl, "HERE", home / "bin"):
+            t = team(d, [{"name": "tooling", "path": ".", "owns": ["tools"], "role": "zone"}], {"tooling": ["tools"]})
+            assert cl.guard_walls(t, "tooling").zone == "."
+
+
+def test_the_walls_landing_reads_allow_a_root_lock_unless_the_orchestrator_owns_it():
+    """Orc-Acme #4568, D540: check_work_order asks these walls whether a lock file may land with a zone's change."""
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as h:
+        home = zone_docs(h, {})
+        with patch.object(cl, "HERE", home / "bin"):
+            t = team(d, [{"glob": "apps/*", "role": "zone"}], {"acme": ["apps/acme"]})
+            assert cl.guard_walls(t, "acme").lockfile("Cargo.lock")
+            t.manifest.write_text('orchestrator_owns = ["Cargo.lock"]\n')
+            walls = cl.guard_walls(t, "acme")
+            assert (walls.lockfile("Cargo.lock"), walls.lockfile("apps/acme/Cargo.lock")) == (False, True)
+
+
+@pytest.mark.parametrize(
+    "files, orchestrator_owns, expected",
+    [
+        pytest.param(["src/input.toml", "dist/output.json"], [], [], id="input-and-generated"),
+        pytest.param(["dist/output.json"], [], ["dist/output.json"], id="generated-alone"),
+        pytest.param(["src/input.toml", "dist/output.json"], ["dist/output.json"],
+                     ["dist/output.json"], id="orchestrator-owned"),
+        pytest.param(["src/input.toml", "dist/output.json", "other/file.py"], [], ["other/file.py"],
+                     id="other-outside"),
+    ],
+)
+def test_g1_outside_walls_generated_crossing(tmp_path, files, orchestrator_owns, expected):
+    root = tmp_path / "root"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    zone_docs(home, {})
+    t = team(root, [{"name": "tooling", "path": "src", "owns": ["src"], "role": "zone"}],
+             {"tooling": ["src"]})
+    t.manifest.write_text(
+        f"orchestrator_owns = {json.dumps(orchestrator_owns)}\n"
+        '[land]\ngenerated = { "dist/*.json" = ["src/*.toml"] }\n'
+    )
+    with patch.object(cl, "HERE", home / "bin"):
+        assert cl.g1_outside_walls(t, {"zone": "tooling", "tree": str(root)}, files) == expected
+
+
+@pytest.mark.parametrize(
+    "merge_into,names,outside,refused_file",
+    [
+        pytest.param("A", ["wa", "wb"], False, None, id="partner-merged-in-set"),
+        pytest.param("partner-ff", ["wa", "wb"], False, "B/b.txt", id="fast-forward-onto-partner-tip"),
+        pytest.param("A", ["wa"], False, "B/b.txt", id="partner-merged-alone"),
+        pytest.param("B", ["wa", "wb"], True, "B/x.txt", id="own-outside-merged-by-partner"),
+        pytest.param("side", ["wa", "wb"], False, "B/x.txt", id="side-branch-own-edit-partner-merged"),
+        pytest.param("C", ["wa", "wb"], False, "C/c.txt", id="outside-lane-via-partner"),
+        pytest.param("evil", ["wa", "wb"], False, "B/x.txt", id="outside-edit-in-partner-merge"),
+        pytest.param("evil-ff", ["wa", "wb"], False, "C/x.txt", id="fast-forward-onto-evil-merge"),
+    ],
+)
+def test_checked_members_partner_merge_walls(tmp_path, merge_into, names, outside, refused_file):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = setup.environment(home, **setup.COMMITTER, CODETEAM_LAND_TOOL="1")
+    cl = setup.load_entry("cl_set_partner_walls", run=None, env=env, clear=True, register=True)
+
+    with patch.dict(os.environ, env, clear=True):
+        team, trees, _ = setup.partner_repo(cl, tmp_path, merge_into, outside)
+        for zone, name in (("A", "wa"), ("B", "wb")):
+            if name in names:
+                team.save_wo({"wo": name, "zone": zone, "tree": str(trees[zone]), "branch": f"wo/{zone}"})
+
+        stderr = io.StringIO()
+        members = None
+        with contextlib.redirect_stderr(stderr):
+            try:
+                members = cl.checked_members(team, names)
+            except SystemExit:
+                pass
+        assert (members is None) == (refused_file is not None), stderr.getvalue()
+        if refused_file is not None:
+            assert "walls" in stderr.getvalue()
+            assert refused_file in stderr.getvalue()
+        else:
+            assert [rec["wo"] for rec, _ in members] == ["wa", "wb"]
+
+
+@pytest.mark.parametrize(
+    "merge_into,as_set,expected",
+    [
+        pytest.param("A", True, "clean", id="set-clean-partner-merge"),
+        pytest.param("edit", True, "edit", id="set-partner-merge-with-own-edit"),
+        pytest.param("A", False, "lone", id="lone-partner-merge"),
+        pytest.param("ff", True, "ff", id="set-fast-forward-fails-closed"),
+    ],
+)
+def test_stage3_record_partner_ranges(tmp_path, merge_into, as_set, expected):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = setup.environment(home, **setup.COMMITTER, CODETEAM_LAND_TOOL="1")
+    cl = setup.load_entry("cl_stage3_partner_ranges", run=None, env=env, clear=True, register=True)
+    with patch.dict(os.environ, env, clear=True):
+        team, trees, commits = setup.partner_repo(cl, tmp_path, merge_into)
+        records = [{"wo": f"w{zone.lower()}", "zone": zone, "tree": str(trees[zone]),
+                    "tip": setup.git_out(trees[zone], "rev-parse", "HEAD")} for zone in ("A", "B")]
+        row = cl.stage3_record(team, records[0], records if as_set else None)
+        expected_commits = {
+            "clean": {commits["A"]},
+            "edit": {commits["A"], commits["merge"]},
+            "lone": {commits["A"], commits["B"]},
+            "ff": {commits["A"], commits["B"]},
+        }
+        assert set(row["commits"]["Kong"]) == expected_commits[expected]
+        row["recipient"] = "Kong"
+        if as_set:
+            row["with"] = [{key: records[1][key] for key in ("wo", "zone", "tip")}]
+        request = cl.stage3_request(team, [row])
+        command = request.split(f"; codeteam-land {team.manifest} reviewed {row['wo']}", 1)[0].split(": ", 2)[-1]
+        if as_set:
+            args = shlex.split(command)
+            assert args[:5] == ["git", "-C", str(team.repo), "show", "--cc"]
+            assert set(args[5:]) == expected_commits[expected]
+            assert len(args[5:]) == len(expected_commits[expected])
+        else:
+            assert f"log --no-merges -p {records[0]['tip']} --not" in command
+
+
+if __name__ == "__main__":
+    test_a_glob_zone_owns_the_docs_zone_docs_names_for_its_folder()
+    test_a_named_lane_keeps_its_own_path()
+    test_the_walls_landing_reads_allow_a_root_lock_unless_the_orchestrator_owns_it()
+    print("all passed")
